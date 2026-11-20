@@ -1,12 +1,11 @@
-// Package linkg16 implements LinkG16 and EqWire from zk-creds (Appendices E/F)
-// for gnark's native BLS12-381 Groth16 proof system.
+// Package linkg16 implements LinkG16 (zk-creds, Appendix C) and EqWire
+// (Appendix D) for gnark's native BLS12-381 Groth16 proof system.
+//
 // The first t circuit public inputs (after the implicit constant-one wire)
-// are hidden and shown to be equal across all linked proofs.
+// are hidden and proven equal across all linked proofs.
 package linkg16
 
 import (
-	"crypto/sha512"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -16,33 +15,31 @@ import (
 	groth16 "github.com/consensys/gnark/backend/groth16/bls12-381"
 )
 
+// LinkG16 groups the LinkG16 proving and verification methods.
+// It has no mutable state.
+type LinkG16 struct{}
+
 // LinkedGroth16 is one rerandomized and blinded Groth16 proof, together
-// with its commitment to the shared public inputs.
+// with its commitment U to the shared public inputs.
 type LinkedGroth16 struct {
 	A, C, U bls381.G1Affine
 	B       bls381.G2Affine
 }
 
-// EqWireProof proves that every U commits to the same t field elements.
-// T are the sigma-protocol commitments; Rho and Sigma are its responses.
-type EqWireProof struct {
-	T     []bls381.G1Affine
-	Rho   []fr.Element
-	Sigma []fr.Element
-}
-
-// Proof is the complete LinkG16 proof over k underlying Groth16 proofs.
+// Proof is a LinkG16 proof over k underlying Groth16 proofs.
 type Proof struct {
 	Instances []LinkedGroth16
 	EqWire    EqWireProof
 }
 
-// Link rerandomizes and links existing Groth16 proofs, hiding shared.
-// For each circuit, shared must be its first t public values; known[i]
-// contains the remaining public values in gnark witness order.
-// The keys must come from a gamma=1 setup. Native gnark commitments are
-// deliberately not supported.
-func Link(shared []fr.Element, proofs []*groth16.Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) (*Proof, error) {
+// Prove rerandomizes existing Groth16 proofs and links their first t public
+// inputs while keeping those inputs hidden from the verifier.
+//
+// shared is the common prefix of every circuit's public inputs; known[i]
+// contains the remaining public inputs of circuit i in gnark witness order.
+// The verifying keys must come from a gamma=1 setup, and native gnark
+// commitments are not supported.
+func (LinkG16) Prove(shared []fr.Element, proofs []*groth16.Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) (*Proof, error) {
 	k, t := len(proofs), len(shared)
 	if k < 2 || t == 0 || len(keys) != k || len(known) != k {
 		return nil, errors.New("invalid numbers of proofs, keys or shared inputs")
@@ -51,31 +48,19 @@ func Link(shared []fr.Element, proofs []*groth16.Proof, keys []*groth16.Verifyin
 		return nil, err
 	}
 
-	out := &Proof{
-		Instances: make([]LinkedGroth16, k),
-		EqWire: EqWireProof{
-			T:     make([]bls381.G1Affine, k),
-			Rho:   make([]fr.Element, t),
-			Sigma: make([]fr.Element, k),
-		},
-	}
+	out := &Proof{Instances: make([]LinkedGroth16, k)}
 	blinds := make([]fr.Element, k)
-	masks := make([]fr.Element, t)
-	for j := range masks {
-		if _, err := masks[j].SetRandom(); err != nil {
-			return nil, err
-		}
-	}
 
-	for i := range proofs {
-		p, vk := proofs[i], keys[i]
-		if p == nil || len(p.Commitments) != 0 || !p.Ar.IsInSubGroup() ||
-			!p.Bs.IsInSubGroup() || !p.Krs.IsInSubGroup() ||
-			p.Ar.IsInfinity() || p.Bs.IsInfinity() {
+	for i, original := range proofs {
+		vk := keys[i]
+		if original == nil || len(original.Commitments) != 0 ||
+			!original.Ar.IsInSubGroup() || !original.Bs.IsInSubGroup() ||
+			!original.Krs.IsInSubGroup() || original.Ar.IsInfinity() ||
+			original.Bs.IsInfinity() {
 			return nil, fmt.Errorf("invalid Groth16 proof %d", i)
 		}
 
-		var zeta, omega, mask fr.Element
+		var zeta, omega fr.Element
 		for {
 			if _, err := zeta.SetRandom(); err != nil {
 				return nil, err
@@ -90,58 +75,48 @@ func Link(shared []fr.Element, proofs []*groth16.Proof, keys []*groth16.Verifyin
 		if _, err := blinds[i].SetRandom(); err != nil {
 			return nil, err
 		}
-		if _, err := mask.SetRandom(); err != nil {
-			return nil, err
-		}
 
-		// Groth16.Rerand: (zeta^-1 A, zeta(B+omega delta2), C+omega A).
-		var v big.Int
+		// Groth16.Rerand:
+		// (zeta^-1 A, zeta * (B + omega * delta2), C + omega * A).
+		var scalar big.Int
 		var inv fr.Element
-		inv.Inverse(&zeta).BigInt(&v)
-		out.Instances[i].A.ScalarMultiplication(&p.Ar, &v)
+		inv.Inverse(&zeta).BigInt(&scalar)
+		out.Instances[i].A.ScalarMultiplication(&original.Ar, &scalar)
 
-		omega.BigInt(&v)
-		var term2 bls381.G2Affine
-		term2.ScalarMultiplication(&vk.G2.Delta, &v)
-		term2.Add(&term2, &p.Bs)
-		zeta.BigInt(&v)
-		out.Instances[i].B.ScalarMultiplication(&term2, &v)
+		omega.BigInt(&scalar)
+		var bTerm bls381.G2Affine
+		bTerm.ScalarMultiplication(&vk.G2.Delta, &scalar)
+		bTerm.Add(&bTerm, &original.Bs)
+		zeta.BigInt(&scalar)
+		out.Instances[i].B.ScalarMultiplication(&bTerm, &scalar)
 
-		omega.BigInt(&v)
-		var term1 bls381.G1Affine
-		term1.ScalarMultiplication(&p.Ar, &v)
-		out.Instances[i].C.Add(&p.Krs, &term1)
-		blinds[i].BigInt(&v)
-		term1.ScalarMultiplicationBase(&v)
-		out.Instances[i].C.Sub(&out.Instances[i].C, &term1)
+		omega.BigInt(&scalar)
+		var aTerm bls381.G1Affine
+		aTerm.ScalarMultiplication(&original.Ar, &scalar)
+		out.Instances[i].C.Add(&original.Krs, &aTerm)
 
-		out.Instances[i].U = eqwireCommit(vk, shared, &blinds[i])
-		out.EqWire.T[i] = eqwireCommit(vk, masks, &mask)
-		out.EqWire.Sigma[i] = mask
+		// Blind the rerandomized C as C' = C - blind * G1.
+		blinds[i].BigInt(&scalar)
+		aTerm.ScalarMultiplicationBase(&scalar)
+		out.Instances[i].C.Sub(&out.Instances[i].C, &aTerm)
 	}
 
-	c := challenge(out, keys, known)
-	for j := range masks {
-		out.EqWire.Rho[j].Mul(&c, &shared[j]).Sub(&masks[j], &out.EqWire.Rho[j])
-	}
-	for i := range blinds {
-		var cz fr.Element
-		cz.Mul(&c, &blinds[i])
-		out.EqWire.Sigma[i].Sub(&out.EqWire.Sigma[i], &cz)
+	// EqWire generates U_i, proves equality of the hidden shared inputs,
+	// and binds its Fiat-Shamir challenge to the linked Groth16 transcript.
+	if err := (EqWire{}).Prove(out, shared, blinds, keys, known); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// Verify checks EqWire and each LinkG16 pairing equation.
-// known[i] is the remaining public input vector for circuit i, *not* the
-// full gnark public witness, and never includes the hidden shared values.
-func Verify(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) error {
+// Verify checks the EqWire proof and all LinkG16 pairing equations.
+// known[i] excludes the hidden shared inputs and the implicit constant 1.
+func (LinkG16) Verify(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) error {
 	if p == nil {
 		return errors.New("nil LinkG16 proof")
 	}
 	k, t := len(p.Instances), len(p.EqWire.Rho)
-	if k < 2 || t == 0 || len(keys) != k || len(known) != k ||
-		len(p.EqWire.T) != k || len(p.EqWire.Sigma) != k {
+	if k < 2 || t == 0 || len(keys) != k || len(known) != k {
 		return errors.New("invalid LinkG16 proof dimensions")
 	}
 	if err := validateKeys(keys, known, t); err != nil {
@@ -151,40 +126,27 @@ func Verify(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) error 
 	for i := range p.Instances {
 		q := &p.Instances[i]
 		if !q.A.IsInSubGroup() || !q.B.IsInSubGroup() ||
-			!q.C.IsInSubGroup() || !q.U.IsInSubGroup() ||
-			!p.EqWire.T[i].IsInSubGroup() || q.A.IsInfinity() || q.B.IsInfinity() {
-			return fmt.Errorf("invalid group point in instance %d", i)
+			!q.C.IsInSubGroup() || q.A.IsInfinity() || q.B.IsInfinity() {
+			return fmt.Errorf("invalid Groth16 group point in instance %d", i)
 		}
 	}
-
-	c := challenge(p, keys, known)
-	var cBig big.Int
-	c.BigInt(&cBig)
-	for i := range p.Instances {
-		q, vk := &p.Instances[i], keys[i]
-
-		// T_i = sum_j rho_j W_ij + sigma_i delta1_i + c U_i.
-		check := eqwireCommit(vk, p.EqWire.Rho, &p.EqWire.Sigma[i])
-		var cU bls381.G1Affine
-		cU.ScalarMultiplication(&q.U, &cBig)
-		check.Add(&check, &cU)
-		if !check.Equal(&p.EqWire.T[i]) {
-			return fmt.Errorf("EqWire verification failed at instance %d", i)
-		}
+	if err := (EqWire{}).Verify(p, keys, known); err != nil {
+		return err
 	}
 
 	_, _, _, g2 := bls381.Generators()
 	for i := range p.Instances {
 		q, vk := &p.Instances[i], keys[i]
-		// S_i = W_i0 (the implicit constant 1) + sum known_j W_i(t+j).
+
+		// S_i = W_i0 (the implicit 1 wire) + sum_j known_ij * W_i(t+j).
 		var s bls381.G1Jac
 		s.FromAffine(&vk.G1.K[0])
 		for j := range known[i] {
-			var tmp bls381.G1Affine
+			var term bls381.G1Affine
 			var scalar big.Int
 			known[i][j].BigInt(&scalar)
-			tmp.ScalarMultiplication(&vk.G1.K[1+t+j], &scalar)
-			s.AddMixed(&tmp)
+			term.ScalarMultiplication(&vk.G1.K[1+t+j], &scalar)
+			s.AddMixed(&term)
 		}
 		var sAffine bls381.G1Affine
 		sAffine.FromJacobian(&s)
@@ -194,6 +156,7 @@ func Verify(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) error 
 		minusAlpha.Neg(&vk.G1.Alpha)
 		minusC.Neg(&q.C)
 		minusS.Neg(&sAffine)
+
 		ok, err := bls381.PairingCheck(
 			[]bls381.G1Affine{q.A, minusAlpha, minusC, minusS},
 			[]bls381.G2Affine{q.B, vk.G2.Beta, vk.G2.Delta, g2},
@@ -203,25 +166,6 @@ func Verify(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) error 
 		}
 	}
 	return nil
-}
-
-// eqwireCommit is z[delta]_1 + sum_j a_j W_j, the EqWire relation.
-func eqwireCommit(vk *groth16.VerifyingKey, a []fr.Element, z *fr.Element) bls381.G1Affine {
-	var scalar big.Int
-	z.BigInt(&scalar)
-	var initial bls381.G1Affine
-	initial.ScalarMultiplication(&vk.G1.Delta, &scalar)
-	var sum bls381.G1Jac
-	sum.FromAffine(&initial)
-	for j := range a {
-		var term bls381.G1Affine
-		a[j].BigInt(&scalar)
-		term.ScalarMultiplication(&vk.G1.K[1+j], &scalar)
-		sum.AddMixed(&term)
-	}
-	var result bls381.G1Affine
-	result.FromJacobian(&sum)
-	return result
 }
 
 func validateKeys(keys []*groth16.VerifyingKey, known [][]fr.Element, t int) error {
@@ -242,55 +186,4 @@ func validateKeys(keys []*groth16.VerifyingKey, known [][]fr.Element, t int) err
 		}
 	}
 	return nil
-}
-
-// challenge is the domain-separated Fiat-Shamir transform of EqWire, bound to
-// the *ordered* verifying keys, complete public statements, blinded Groth16
-// proofs, EqWire base commitments and sigma commitments.
-func challenge(p *Proof, keys []*groth16.VerifyingKey, known [][]fr.Element) fr.Element {
-	h := sha512.New()
-	_, _ = h.Write([]byte("zk-creds/LinkG16/EqWire/BLS12-381/v1"))
-	var n [8]byte
-	putLen := func(x int) {
-		binary.BigEndian.PutUint64(n[:], uint64(x))
-		_, _ = h.Write(n[:])
-	}
-	putG1 := func(x *bls381.G1Affine) {
-		b := x.Bytes()
-		_, _ = h.Write(b[:])
-	}
-	putG2 := func(x *bls381.G2Affine) {
-		b := x.Bytes()
-		_, _ = h.Write(b[:])
-	}
-	putFr := func(x *fr.Element) {
-		b := x.Bytes()
-		_, _ = h.Write(b[:])
-	}
-	putLen(len(p.Instances))
-	putLen(len(p.EqWire.Rho))
-	for i, vk := range keys {
-		putG1(&vk.G1.Alpha)
-		putG1(&vk.G1.Delta)
-		putG2(&vk.G2.Beta)
-		putG2(&vk.G2.Delta)
-		putG2(&vk.G2.Gamma)
-		putLen(len(vk.G1.K))
-		for j := range vk.G1.K {
-			putG1(&vk.G1.K[j])
-		}
-		putLen(len(known[i]))
-		for j := range known[i] {
-			putFr(&known[i][j])
-		}
-		q := &p.Instances[i]
-		putG1(&q.A)
-		putG2(&q.B)
-		putG1(&q.C)
-		putG1(&q.U)
-		putG1(&p.EqWire.T[i])
-	}
-	var c fr.Element
-	c.SetBytes(h.Sum(nil))
-	return c
 }

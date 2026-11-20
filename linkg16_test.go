@@ -1,235 +1,197 @@
 package linkg16
 
 import (
+	"strings"
 	"testing"
 
-	"github.com/consensys/gnark-crypto/ecc"
-	curve "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	bls381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
-	"github.com/consensys/gnark/backend/groth16"
-	bls "github.com/consensys/gnark/backend/groth16/bls12-381"
-	cs "github.com/consensys/gnark/constraint/bls12-381"
-	"github.com/consensys/gnark/frontend"
-	"github.com/consensys/gnark/frontend/cs/r1cs"
+	groth16 "github.com/consensys/gnark/backend/groth16/bls12-381"
 )
 
-type squareCircuit struct {
-	Shared  frontend.Variable `gnark:",public"`
-	Visible frontend.Variable `gnark:",public"`
-	Secret  frontend.Variable
-}
+// TestLinkG16ProveVerifyRoundTrip covers two hidden public inputs, differing
+// known-input lengths, and three linked proofs. Every original proof in the
+// fixture satisfies the Groth16 pairing equation for the fixture's gamma=1 VK.
+func TestLinkG16ProveVerifyRoundTrip(t *testing.T) {
+	f := newTestFixture(3)
+	linker := LinkG16{}
 
-func (c *squareCircuit) Define(api frontend.API) error {
-	api.AssertIsEqual(api.Mul(c.Shared, c.Shared), api.Add(c.Visible, c.Secret))
-	return nil
-}
-
-type sumCircuit struct {
-	Shared  frontend.Variable `gnark:",public"`
-	Visible frontend.Variable `gnark:",public"`
-	Secret  frontend.Variable
-}
-
-func (c *sumCircuit) Define(api frontend.API) error {
-	api.AssertIsEqual(api.Add(c.Shared, c.Secret), c.Visible)
-	return nil
-}
-
-type twoSharedCircuit struct {
-	Shared0 frontend.Variable `gnark:",public"`
-	Shared1 frontend.Variable `gnark:",public"`
-	Visible frontend.Variable `gnark:",public"`
-	Secret  frontend.Variable
-}
-
-func (c *twoSharedCircuit) Define(api frontend.API) error {
-	api.AssertIsEqual(api.Add(api.Mul(c.Shared0, c.Shared1), c.Secret), c.Visible)
-	return nil
-}
-
-// A fixture generates real gnark proofs and distinct gamma=1 keys.
-type fixture struct {
-	proofs []*bls.Proof
-	keys   []*bls.VerifyingKey
-	shared []fr.Element
-	known  [][]fr.Element
-}
-
-func makeFixture(tb testing.TB, differentSecondShared bool) fixture {
-	tb.Helper()
-	assignments := []frontend.Circuit{
-		&squareCircuit{Shared: 3, Visible: 5, Secret: 4},
-		&sumCircuit{Shared: 3, Visible: 11, Secret: 8},
+	first, err := linker.Prove(f.shared, f.proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatalf("Prove: %v", err)
 	}
-	if differentSecondShared {
-		assignments[1] = &sumCircuit{Shared: 4, Visible: 11, Secret: 7}
+	if got, want := len(first.Instances), 3; got != want {
+		t.Fatalf("instance count: got %d, want %d", got, want)
 	}
-	circuits := []frontend.Circuit{&squareCircuit{}, &sumCircuit{}}
-	f := fixture{
-		proofs: make([]*bls.Proof, len(circuits)),
-		keys:   make([]*bls.VerifyingKey, len(circuits)),
-		shared: []fr.Element{fr.NewElement(3)},
-		known:  [][]fr.Element{{fr.NewElement(5)}, {fr.NewElement(11)}},
+	if got, want := len(first.EqWire.Rho), len(f.shared); got != want {
+		t.Fatalf("hidden input count: got %d, want %d", got, want)
 	}
-	for i := range circuits {
-		compiled, err := frontend.Compile(ecc.BLS12_381.ScalarField(), r1cs.NewBuilder, circuits[i])
-		if err != nil {
-			tb.Fatal(err)
-		}
-		pk, vk, err := Setup(compiled.(*cs.R1CS))
-		if err != nil {
-			tb.Fatal(err)
-		}
-		witness, err := frontend.NewWitness(assignments[i], ecc.BLS12_381.ScalarField())
-		if err != nil {
-			tb.Fatal(err)
-		}
-		proof, err := groth16.Prove(compiled, pk, witness)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		publicWitness, err := witness.Public()
-		if err != nil {
-			tb.Fatal(err)
-		}
-		if err := groth16.Verify(proof, vk, publicWitness); err != nil {
-			tb.Fatalf("gamma=1 setup failed native Groth16 verification: %v", err)
-		}
-		f.proofs[i] = proof.(*bls.Proof)
-		f.keys[i] = vk
+	if err := linker.Verify(first, f.keys, f.known); err != nil {
+		t.Fatalf("Verify of freshly linked proof: %v", err)
 	}
-	return f
+
+	// Proving twice must produce independently randomized linked instances.
+	second, err := linker.Prove(f.shared, f.proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatalf("second Prove: %v", err)
+	}
+	if err := linker.Verify(second, f.keys, f.known); err != nil {
+		t.Fatalf("Verify of second proof: %v", err)
+	}
+	if first.Instances[0].A.Equal(&second.Instances[0].A) &&
+		first.Instances[0].B.Equal(&second.Instances[0].B) &&
+		first.Instances[0].C.Equal(&second.Instances[0].C) {
+		t.Fatal("two independently generated proofs have identical blinded instance 0")
+	}
 }
 
-func TestLinkVerifyAndRerandomize(t *testing.T) {
-	f := makeFixture(t, false)
-	p, err := Link(f.shared, f.proofs, f.keys, f.known)
+func TestLinkG16RejectsTamperedPublicInputs(t *testing.T) {
+	f := newTestFixture(2)
+	p, err := (LinkG16{}).Prove(f.shared, f.proofs, f.keys, f.known)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	known := copyTestKnown(f.known)
+	incrementTestFr(&known[0][0])
+	if err := (LinkG16{}).Verify(p, f.keys, known); err == nil {
+		t.Fatal("Verify accepted a changed known public input")
+	}
+}
+
+func TestLinkG16RejectsIncorrectSharedInputs(t *testing.T) {
+	f := newTestFixture(2)
+	wrongShared := append([]fr.Element(nil), f.shared...)
+	incrementTestFr(&wrongShared[0])
+
+	// Prove links the supplied shared inputs. It does not first verify the
+	// underlying Groth16 proofs, so the mismatch is caught at Verify time.
+	p, err := (LinkG16{}).Prove(wrongShared, f.proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatalf("Prove: %v", err)
+	}
+	if err := (LinkG16{}).Verify(p, f.keys, f.known); err == nil ||
+		!strings.Contains(err.Error(), "Groth16 pairing verification failed") {
+		t.Fatalf("want Groth16 pairing failure for incorrect shared input, got %v", err)
+	}
+}
+
+func TestLinkG16RejectsInvalidUnderlyingGroth16Proof(t *testing.T) {
+	f := newTestFixture(2)
+	proofs := append([]*groth16.Proof(nil), f.proofs...)
+	bad := *proofs[0]
+	bad.Krs = testG1(testFr(999)) // valid curve point, invalid pairing relation
+	proofs[0] = &bad
+
+	p, err := (LinkG16{}).Prove(f.shared, proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatalf("Prove: %v", err)
+	}
+	if err := (LinkG16{}).Verify(p, f.keys, f.known); err == nil ||
+		!strings.Contains(err.Error(), "Groth16 pairing verification failed") {
+		t.Fatalf("want Groth16 pairing failure for forged proof, got %v", err)
+	}
+}
+
+func TestLinkG16RejectsMalformedProofs(t *testing.T) {
+	f := newTestFixture(2)
+	valid, err := (LinkG16{}).Prove(f.shared, f.proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (LinkG16{}).Verify(nil, f.keys, f.known); err == nil {
+		t.Fatal("Verify accepted a nil LinkG16 proof")
+	}
+
+	t.Run("missing EqWire response", func(t *testing.T) {
+		bad := copyTestLinkedProof(valid)
+		bad.EqWire.Rho = nil
+		if err := (LinkG16{}).Verify(bad, f.keys, f.known); err == nil {
+			t.Fatal("Verify accepted a proof without EqWire responses")
+		}
+	})
+	t.Run("wrong instance count", func(t *testing.T) {
+		bad := copyTestLinkedProof(valid)
+		bad.Instances = bad.Instances[:1]
+		if err := (LinkG16{}).Verify(bad, f.keys, f.known); err == nil {
+			t.Fatal("Verify accepted a single linked instance")
+		}
+	})
+	t.Run("A is infinity", func(t *testing.T) {
+		bad := copyTestLinkedProof(valid)
+		bad.Instances[0].A = bls381.G1Affine{}
+		if err := (LinkG16{}).Verify(bad, f.keys, f.known); err == nil {
+			t.Fatal("Verify accepted an invalid A point")
+		}
+	})
+	t.Run("B is infinity", func(t *testing.T) {
+		bad := copyTestLinkedProof(valid)
+		bad.Instances[0].B = bls381.G2Affine{}
+		if err := (LinkG16{}).Verify(bad, f.keys, f.known); err == nil {
+			t.Fatal("Verify accepted an invalid B point")
+		}
+	})
+}
+
+func TestLinkG16ProveRejectsInvalidInputs(t *testing.T) {
+	f := newTestFixture(2)
+	linker := LinkG16{}
+
+	tests := []struct {
+		name   string
+		shared []fr.Element
+		proofs []*groth16.Proof
+		keys   []*groth16.VerifyingKey
+		known  [][]fr.Element
+	}{
+		{"no hidden wires", nil, f.proofs, f.keys, f.known},
+		{"one proof", f.shared, f.proofs[:1], f.keys[:1], f.known[:1]},
+		{"missing key", f.shared, f.proofs, f.keys[:1], f.known},
+		{"missing known inputs", f.shared, f.proofs, f.keys, f.known[:1]},
+		{"nil original proof", f.shared, []*groth16.Proof{nil, f.proofs[1]}, f.keys, f.known},
+		{"nil verifying key", f.shared, f.proofs, []*groth16.VerifyingKey{nil, f.keys[1]}, f.known},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := linker.Prove(tt.shared, tt.proofs, tt.keys, tt.known); err == nil {
+				t.Fatal("Prove accepted malformed inputs")
+			}
+		})
+	}
+
+	t.Run("non-unit gamma", func(t *testing.T) {
+		keys := copyTestKeys(f.keys)
+		keys[0].G2.Gamma = testG2(testFr(2))
+		if _, err := linker.Prove(f.shared, f.proofs, keys, f.known); err == nil {
+			t.Fatal("Prove accepted a VK without gamma=1")
+		}
+	})
+	t.Run("wrong public wire count", func(t *testing.T) {
+		keys := copyTestKeys(f.keys)
+		keys[0].G1.K = keys[0].G1.K[:len(keys[0].G1.K)-1]
+		if _, err := linker.Prove(f.shared, f.proofs, keys, f.known); err == nil {
+			t.Fatal("Prove accepted a VK with an incorrect number of public wires")
+		}
+	})
+	t.Run("native commitments", func(t *testing.T) {
+		proofs := append([]*groth16.Proof(nil), f.proofs...)
+		bad := *proofs[0]
+		bad.Commitments = []bls381.G1Affine{testG1(testFr(1))}
+		proofs[0] = &bad
+		if _, err := linker.Prove(f.shared, proofs, f.keys, f.known); err == nil {
+			t.Fatal("Prove accepted native gnark commitments")
+		}
+	})
+}
+
+func TestLinkG16LegacyFunctions(t *testing.T) {
+	f := newTestFixture(2)
+	p, err := Link(f.shared, f.proofs, f.keys, f.known)
+	if err != nil {
+		t.Fatalf("Link: %v", err)
 	}
 	if err := Verify(p, f.keys, f.known); err != nil {
-		t.Fatal(err)
-	}
-	q, err := Link(f.shared, f.proofs, f.keys, f.known)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Verify(q, f.keys, f.known); err != nil {
-		t.Fatal(err)
-	}
-	for i := range p.Instances {
-		if p.Instances[i].A.Equal(&q.Instances[i].A) || p.Instances[i].U.Equal(&q.Instances[i].U) {
-			t.Fatal("rerandomization produced a repeated group element")
-		}
-	}
-}
-
-func TestRejectDifferentHiddenValues(t *testing.T) {
-	f := makeFixture(t, true)
-	p, err := Link(f.shared, f.proofs, f.keys, f.known)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Verify(p, f.keys, f.known); err == nil {
-		t.Fatal("linked proofs with different hidden values")
-	}
-}
-
-func TestRejectTampering(t *testing.T) {
-	f := makeFixture(t, false)
-	p, err := Link(f.shared, f.proofs, f.keys, f.known)
-	if err != nil {
-		t.Fatal(err)
-	}
-	badKnown := [][]fr.Element{{fr.NewElement(6)}, {fr.NewElement(11)}}
-	if Verify(p, f.keys, badKnown) == nil {
-		t.Fatal("accepted a changed public input")
-	}
-	var one fr.Element
-	one.SetOne()
-	p.EqWire.Rho[0].Add(&p.EqWire.Rho[0], &one)
-	if Verify(p, f.keys, f.known) == nil {
-		t.Fatal("accepted a changed EqWire response")
-	}
-	p, err = Link(f.shared, f.proofs, f.keys, f.known)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, g1, _ := curve.Generators()
-	p.Instances[0].A.Add(&p.Instances[0].A, &g1)
-	if Verify(p, f.keys, f.known) == nil {
-		t.Fatal("accepted a changed Groth16 proof")
-	}
-}
-
-func TestRejectNonLinkableKey(t *testing.T) {
-	f := makeFixture(t, false)
-	keys := append([]*bls.VerifyingKey(nil), f.keys...)
-	modified := *keys[0]
-	modified.G2.Gamma = modified.G2.Delta
-	keys[0] = &modified
-	if _, err := Link(f.shared, f.proofs, keys, f.known); err == nil {
-		t.Fatal("accepted key with gamma != 1")
-	}
-}
-
-func TestThreeProofsTwoHiddenInputs(t *testing.T) {
-	const k = 3
-	proofs := make([]*bls.Proof, k)
-	keys := make([]*bls.VerifyingKey, k)
-	known := make([][]fr.Element, k)
-	for i := range proofs {
-		compiled, err := frontend.Compile(ecc.BLS12_381.ScalarField(), r1cs.NewBuilder, &twoSharedCircuit{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		pk, vk, err := Setup(compiled.(*cs.R1CS))
-		if err != nil {
-			t.Fatal(err)
-		}
-		// shared inputs (2,7), and a different public output for each proof
-		visible := 15 + i
-		assignment := &twoSharedCircuit{Shared0: 2, Shared1: 7, Visible: visible, Secret: visible - 14}
-		w, err := frontend.NewWitness(assignment, ecc.BLS12_381.ScalarField())
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := groth16.Prove(compiled, pk, w)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proofs[i], keys[i], known[i] = proof.(*bls.Proof), vk, []fr.Element{fr.NewElement(uint64(visible))}
-	}
-	shared := []fr.Element{fr.NewElement(2), fr.NewElement(7)}
-	p, err := Link(shared, proofs, keys, known)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Verify(p, keys, known); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func BenchmarkLink(b *testing.B) {
-	f := makeFixture(b, false)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := Link(f.shared, f.proofs, f.keys, f.known); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkVerify(b *testing.B) {
-	f := makeFixture(b, false)
-	p, err := Link(f.shared, f.proofs, f.keys, f.known)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := Verify(p, f.keys, f.known); err != nil {
-			b.Fatal(err)
-		}
+		t.Fatalf("Verify: %v", err)
 	}
 }
